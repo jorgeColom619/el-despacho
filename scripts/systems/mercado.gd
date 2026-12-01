@@ -434,7 +434,9 @@ static func monthly(dd: Dictionary) -> void:
 	var manda := not Red.en_partida() or Red.anfitrion()
 	if manda:
 		_ia_mes()
-	for r in R.RECURSOS.keys():
+	# en línea, el precio mundial lo mueve solo el anfitrión (los demás lo reciben cada mes): si no, cada
+	# ordenador tendría sus propias sacudidas y sus propios precios hasta el mes siguiente
+	for r in (R.RECURSOS.keys() if manda else []):
 		var p := float(m["precios"][r])
 		# va hacia el precio que marca lo que produce el mundo, con ruido; el gas, más caro en invierno
 		p += (equilibrio(r) - p) * 0.2 + rng.randf_range(-4.0, 4.0)
@@ -445,7 +447,7 @@ static func monthly(dd: Dictionary) -> void:
 			p += 2.0
 		m["precios"][r] = clampf(p, 40.0, 300.0)
 	var sacudido := ""
-	if rng.randf() < 0.05:
+	if manda and rng.randf() < 0.05:
 		var s: Array = R.SACUDIDAS.pick_random()
 		sacudida(String(s[0]), float(s[1]), String(s[2]))
 		sacudido = String(s[0])
@@ -651,7 +653,7 @@ static func _amenazas(dd: Dictionary) -> void:
 static func cortar(c: String, r: String) -> void:
 	var m := _m()
 	m["cortes"][r] = {"who": c, "until": GS.day + GS.rng.randi_range(150, 240), "prima": PRIMA_CORTE}
-	if r != "agua":
+	if r != "agua" and (not Red.en_partida() or Red.anfitrion()):
 		m["precios"][r] = clampf(float(m["precios"][r]) * 1.12, 40.0, 300.0)
 	var cd: Dictionary = W.COUNTRIES[c]
 	var nm := String(cd["name"])

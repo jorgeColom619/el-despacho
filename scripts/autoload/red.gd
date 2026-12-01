@@ -46,6 +46,24 @@ var chat := []
 var cortes_propios := {}
 var ip_publica := ""
 var upnp_ok := false
+## Partida en curso (para guardarla, reanudarla y volver a entrar): id, y quién falta (país -> datos del jugador)
+var partida_id := ""
+var ausentes := {}
+## Partida guardada que el anfitrión está reanudando (sus datos de sala) o {}
+var reanudando := {}
+## Código de invitación de este ordenador (el de la partida, o el de respuesta del invitado)
+var codigo_propio := ""
+## A qué anfitrión se conectó este invitado (IP o código), para poder volver
+var direccion := ""
+
+signal codigo_listo(codigo: String)
+signal reanudar_partida
+
+const PREFIJO := "DESP-"
+## Servidores STUN públicos: solo dicen a cada ordenador cuál es su dirección vista desde internet
+const STUN := [["stun.l.google.com", 19302], ["stun.cloudflare.com", 3478], ["stun1.l.google.com", 19302]]
+var _objetivo := {}
+var _reintentar_hasta := 0
 
 var _acc := 0.0
 var _ocupado_enviado := false
@@ -105,8 +123,16 @@ func ips_locales() -> Array:
 
 # ------------------------------------------------------------------ conexión
 
-func crear(puerto := PUERTO, con_upnp := true) -> int:
+## Crea la partida. con_codigo: antes de abrir el puerto pregunta a un servidor STUN la dirección pública, para el
+## código de invitación (así se puede entrar aunque el router no deje abrir puertos)
+func crear(puerto := PUERTO, con_upnp := true, con_codigo := true) -> int:
 	salir()
+	if con_codigo:
+		estado.emit("Preparando el código de invitación...")
+		var pub: Dictionary = await direccion_publica(puerto)
+		codigo_propio = _codificar({"i": pub.get("ip", ""), "p": int(pub.get("port", puerto)), "l": ips_locales(), "lp": puerto, "n": String(yo.get("name", ""))})
+		if pub.has("ip"):
+			ip_publica = String(pub["ip"])
 	var peer := ENetMultiplayerPeer.new()
 	var err := peer.create_server(puerto, MAX_JUGADORES)
 	if err != OK:
@@ -121,26 +147,164 @@ func crear(puerto := PUERTO, con_upnp := true) -> int:
 	if con_upnp:
 		_hilo = Thread.new()
 		_hilo.start(_abrir_puerto.bind(puerto))
+	if codigo_propio != "":
+		codigo_listo.emit(codigo_propio)
 	sala_cambiada.emit()
 	return OK
 
 
-func unirse(ip: String, puerto := PUERTO) -> int:
+## Unirse con la IP del anfitrión o con su código de invitación
+func unirse(texto: String, puerto := PUERTO) -> int:
 	salir()
+	texto = texto.strip_edges()
+	direccion = texto
+	var cod := _decodificar(texto)
+	if cod.is_empty():
+		var ip := texto
+		if ":" in texto:
+			ip = texto.get_slice(":", 0)
+			puerto = int(texto.get_slice(":", 1))
+		_objetivo = {"ip": ip, "port": puerto, "lp": 0}
+		_reintentar_hasta = 0
+		estado.emit("Conectando con %s:%d..." % [ip, puerto])
+		return _intentar()
+	# con código: nuestra dirección pública (para el código de respuesta) y, mientras, a intentar entrar
+	var lp := randi_range(24600, 24690)
+	estado.emit("Preparando su código de respuesta...")
+	var pub: Dictionary = await direccion_publica(lp)
+	codigo_propio = _codificar({"i": pub.get("ip", ""), "p": int(pub.get("port", lp)), "l": ips_locales(), "lp": lp, "n": String(yo.get("name", ""))})
+	codigo_listo.emit(codigo_propio)
+	# en la misma red (la misma IP pública, o sin internet), mejor por la red de casa
+	var misma_red := String(cod.get("i", "")) == "" or String(cod.get("i", "")) == String(pub.get("ip", "-"))
+	var locales: Array = cod.get("l", [])
+	if misma_red and not locales.is_empty():
+		_objetivo = {"ip": String(locales[0]), "port": int(cod.get("lp", PUERTO)), "lp": lp}
+	else:
+		_objetivo = {"ip": String(cod.get("i", "")), "port": int(cod.get("p", PUERTO)), "lp": lp}
+	# dos minutos para que el anfitrión pegue nuestro código (si su router no deja entrar sin él)
+	_reintentar_hasta = Time.get_ticks_msec() + 120000
+	estado.emit("Envíe su código de respuesta al anfitrión (botón Copiar). Mientras, intentando entrar en la partida de %s..." % String(cod.get("n", "el anfitrión")))
+	return _intentar()
+
+
+func _intentar() -> int:
+	if multiplayer.multiplayer_peer != null and multiplayer.multiplayer_peer is ENetMultiplayerPeer:
+		multiplayer.multiplayer_peer.close()
 	var peer := ENetMultiplayerPeer.new()
-	var err := peer.create_client(ip.strip_edges(), puerto)
+	var err := peer.create_client(String(_objetivo["ip"]), int(_objetivo["port"]), 0, 0, 0, int(_objetivo.get("lp", 0)))
 	if err != OK:
-		estado.emit("No se ha podido conectar con %s." % ip)
+		estado.emit("No se ha podido conectar con %s." % _objetivo["ip"])
 		return err
 	multiplayer.multiplayer_peer = peer
 	modo = "invitado"
-	_puerto = puerto
+	_puerto = int(_objetivo["port"])
 	_conectar_senales()
-	estado.emit("Conectando con %s:%d..." % [ip, puerto])
 	return OK
 
 
-func salir() -> void:
+## El anfitrión pega el código de respuesta de un jugador: le «abre paso» enviándole paquetes desde el puerto de
+## la partida, para que el router deje entrar los suyos
+func admitir(codigo: String) -> bool:
+	var cod := _decodificar(codigo)
+	if cod.is_empty() or not anfitrion() or not (multiplayer.multiplayer_peer is ENetMultiplayerPeer):
+		estado.emit("Ese código no es válido.")
+		return false
+	var destinos := []
+	if String(cod.get("i", "")) != "":
+		destinos.append([String(cod["i"]), int(cod.get("p", 0))])
+	for l in cod.get("l", []):
+		destinos.append([String(l), int(cod.get("lp", 0))])
+	estado.emit("Abriendo paso a %s..." % String(cod.get("n", "el jugador")))
+	_perforar(destinos)
+	return true
+
+
+func _perforar(destinos: Array) -> void:
+	var fin := Time.get_ticks_msec() + 25000
+	while Time.get_ticks_msec() < fin and anfitrion() and multiplayer.multiplayer_peer is ENetMultiplayerPeer:
+		var host: ENetConnection = (multiplayer.multiplayer_peer as ENetMultiplayerPeer).host
+		if host == null:
+			return
+		for d in destinos:
+			if int(d[1]) > 0:
+				host.socket_send(String(d[0]), int(d[1]), PackedByteArray([0x44, 0x45, 0x53, 0x50]))
+		await get_tree().create_timer(0.25).timeout
+
+
+# ------------------------------------------------------------------ códigos de invitación (STUN)
+
+func _codificar(d: Dictionary) -> String:
+	return PREFIJO + Marshalls.utf8_to_base64(JSON.stringify(d)).replace("=", "").replace("+", "-").replace("/", "_")
+
+
+func _decodificar(t: String) -> Dictionary:
+	var s := t.strip_edges()
+	if not s.begins_with(PREFIJO):
+		return {}
+	s = s.substr(PREFIJO.length()).replace("-", "+").replace("_", "/")
+	while s.length() % 4 != 0:
+		s += "="
+	var j = JSON.parse_string(Marshalls.base64_to_utf8(s))
+	return j if j is Dictionary else {}
+
+
+## Pregunta a un servidor STUN cómo se ve este ordenador desde internet (IP y puerto públicos) desde ese puerto.
+## Devuelve {"ip", "port"} o {} si no hay respuesta.
+func direccion_publica(puerto_local: int) -> Dictionary:
+	var udp := PacketPeerUDP.new()
+	if udp.bind(puerto_local) != OK:
+		return {}
+	var tid := PackedByteArray()
+	tid.resize(12)
+	for i in 12:
+		tid[i] = randi() % 256
+	var req := PackedByteArray([0, 1, 0, 0, 0x21, 0x12, 0xA4, 0x42]) + tid
+	var res := {}
+	for s in STUN:
+		var ip := IP.resolve_hostname(String(s[0]), IP.TYPE_IPV4)
+		if ip == "":
+			continue
+		udp.set_dest_address(ip, int(s[1]))
+		for _intento in 3:
+			udp.put_packet(req)
+			var t0 := Time.get_ticks_msec()
+			while Time.get_ticks_msec() - t0 < 600 and res.is_empty():
+				await get_tree().process_frame
+				while udp.get_available_packet_count() > 0:
+					var r := _leer_stun(udp.get_packet(), tid)
+					if not r.is_empty():
+						res = r
+			if not res.is_empty():
+				break
+		if not res.is_empty():
+			break
+	udp.close()
+	return res
+
+
+## Respuesta STUN (RFC 5389): busca XOR-MAPPED-ADDRESS (o MAPPED-ADDRESS) con IPv4
+static func _leer_stun(pk: PackedByteArray, tid: PackedByteArray) -> Dictionary:
+	if pk.size() < 20 or pk[0] != 0x01 or pk[1] != 0x01 or pk.slice(8, 20) != tid:
+		return {}
+	var i := 20
+	while i + 4 <= pk.size():
+		var tipo := (pk[i] << 8) | pk[i + 1]
+		var lon := (pk[i + 2] << 8) | pk[i + 3]
+		var v := pk.slice(i + 4, i + 4 + lon)
+		if (tipo == 0x0020 or tipo == 0x0001) and v.size() >= 8 and v[1] == 0x01:
+			var port := (v[2] << 8) | v[3]
+			var ip := [v[4], v[5], v[6], v[7]]
+			if tipo == 0x0020:
+				port ^= 0x2112
+				ip = [v[4] ^ 0x21, v[5] ^ 0x12, v[6] ^ 0xA4, v[7] ^ 0x42]
+			return {"ip": "%d.%d.%d.%d" % ip, "port": port}
+		i += 4 + lon + ((4 - lon % 4) % 4)
+	return {}
+
+
+## conservar_archivo: si se cae la conexión a mitad de partida, se sigue guardando en el archivo de la partida en
+## línea (para poder volver a ella), no en el de la partida normal
+func salir(conservar_archivo := false) -> void:
 	if _hilo != null and _hilo.is_started():
 		_hilo.wait_to_finish()
 	_hilo = null
@@ -153,6 +317,14 @@ func salir() -> void:
 	multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
 	modo = "off"
 	en_juego = false
+	# la partida normal vuelve a su archivo de siempre
+	if GS.save_path.begins_with("user://enlinea_") and not conservar_archivo:
+		GS.save_path = GS.SAVE_PATH
+	partida_id = ""
+	ausentes = {}
+	reanudando = {}
+	_reintentar_hasta = 0
+	codigo_propio = ""
 	jugadores = {}
 	ocupados = {}
 	resultados = {}
@@ -204,6 +376,9 @@ func _al_salir(id: int) -> void:
 	if not anfitrion():
 		return
 	var c := String(jugadores.get(id, {}).get("pais", ""))
+	if en_juego and c != "":
+		# puede volver: mientras, su país lo lleva la IA
+		ausentes[c] = jugadores[id].duplicate(true)
 	jugadores.erase(id)
 	ocupados.erase(id)
 	if en_juego and c != "":
@@ -213,20 +388,35 @@ func _al_salir(id: int) -> void:
 
 
 func _conectado() -> void:
+	_reintentar_hasta = 0
 	estado.emit("Conectado. Esperando al anfitrión...")
-	_hola.rpc_id(1, yo)
+	var datos := yo.duplicate(true)
+	# las partidas en línea guardadas en este ordenador (id -> país), para reanudar o volver a entrar
+	datos["guardadas"] = {}
+	for m in partidas_guardadas():
+		var gid := String(m["id"])
+		if not datos["guardadas"].has(gid):
+			datos["guardadas"][gid] = []
+		datos["guardadas"][gid].append(String(m["mi_pais"]))
+	_hola.rpc_id(1, datos)
 
 
 func _fallo() -> void:
-	estado.emit("No se ha podido conectar. Compruebe la IP y que el anfitrión haya abierto el puerto.")
+	# con código de invitación se reintenta: el anfitrión puede tardar en pegar el nuestro
+	if _reintentar_hasta > Time.get_ticks_msec():
+		await get_tree().create_timer(1.0).timeout
+		if _reintentar_hasta > Time.get_ticks_msec() and modo == "invitado":
+			_intentar()
+			return
+	estado.emit("No se ha podido conectar. Compruebe la IP o el código, y que el anfitrión haya pegado su código de respuesta (o abierto el puerto).")
 	salir()
 
 
 func _anfitrion_perdido() -> void:
 	var jugando := en_juego
-	salir()
+	salir(jugando)
 	if jugando:
-		GS.toast.emit("Se ha perdido la conexión con el anfitrión. La partida sigue en solitario.", "warn", "alerta")
+		GS.toast.emit("Se ha perdido la conexión con el anfitrión. La partida está en pausa: puede seguir en solitario (▶) o volver desde Partida en línea → Partidas guardadas.", "warn", "alerta")
 		GS.set_speed(0)
 	else:
 		estado.emit("El anfitrión ha cerrado la partida.")
@@ -298,7 +488,140 @@ func motivo_no_empezar() -> String:
 func empezar() -> void:
 	if motivo_no_empezar() != "":
 		return
+	if not reanudando.is_empty():
+		_reanudar.rpc(String(reanudando["id"]), int(reanudando.get("dia", 0)), config)
+		return
 	_empezar.rpc(randi(), config)
+
+
+# ------------------------------------------------------------------ guardar, reanudar y volver a entrar
+
+## Un archivo por partida y por país: dos copias del juego en el mismo ordenador no se pisan
+func _ruta(id: String, pais := "") -> String:
+	return "user://enlinea_%s_%s.json" % [id, pais if pais != "" else GS.pais]
+
+
+func _ruta_sala(id: String, pais := "") -> String:
+	return "user://enlinea_%s_%s_sala.json" % [id, pais if pais != "" else GS.pais]
+
+
+## Las partidas en línea guardadas en este ordenador (las que tienen su partida y su sala)
+func partidas_guardadas() -> Array:
+	var out := []
+	var dir := DirAccess.open("user://")
+	if dir == null:
+		return out
+	for f in dir.get_files():
+		if f.begins_with("enlinea_") and f.ends_with("_sala.json"):
+			var d = JSON.parse_string(FileAccess.get_file_as_string("user://" + f))
+			if d is Dictionary and FileAccess.file_exists(_ruta(String(d.get("id", "")), String(d.get("mi_pais", "")))):
+				out.append(d)
+	out.sort_custom(func(a, b): return String(a.get("fecha", "")) > String(b.get("fecha", "")))
+	return out
+
+
+func borrar_guardada(id: String, pais := "") -> void:
+	for p in [_ruta(id, pais), _ruta_sala(id, pais)]:
+		if FileAccess.file_exists(p):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(p))
+
+
+## Cada mes, junto a la partida de este ordenador, se guarda la sala (quién llevaba cada país, opciones, día)
+func _guardar_sala() -> void:
+	if partida_id == "" or GS.no_save:
+		return
+	var js := {}
+	for id in jugadores.keys():
+		js[String(jugadores[id]["pais"])] = {"name": jugadores[id]["name"], "party": jugadores[id]["party"], "look": jugadores[id].get("look", {})}
+	for c in ausentes.keys():
+		js[c] = ausentes[c]
+	var d := {"id": partida_id, "jugadores": js, "config": config, "mi_pais": GS.pais, "dia": dia_mundo, "anfitrion": anfitrion(),
+		"direccion": direccion, "fecha": Time.get_datetime_string_from_system(false, true)}
+	var tmp := _ruta_sala(partida_id) + ".tmp"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify(d))
+		f.close()
+		DirAccess.rename_absolute(ProjectSettings.globalize_path(tmp), ProjectSettings.globalize_path(_ruta_sala(partida_id)))
+
+
+## El anfitrión prepara la sala para reanudar una partida guardada (cada jugador vuelve con su país)
+func reanudar(meta: Dictionary, puerto := PUERTO, con_upnp := true, con_codigo := true) -> void:
+	await crear(puerto, con_upnp, con_codigo)
+	reanudando = meta
+	config = meta.get("config", config)
+	yo["pais"] = String(meta["mi_pais"])
+	var mio: Dictionary = meta.get("jugadores", {}).get(yo["pais"], {})
+	yo["party"] = String(mio.get("party", yo["party"]))
+	jugadores = {1: yo.duplicate(true)}
+	_sala.rpc(jugadores, config)
+	estado.emit("Reanudando la partida del %s. Cuando estén todos (o los que vayan a jugar), pulse Reanudar." % String(meta.get("fecha", "")))
+
+
+## Lo que falta para reanudar: los países guardados que aún no tienen jugador
+func faltan() -> Array:
+	var out := []
+	if reanudando.is_empty():
+		return out
+	for c in reanudando.get("jugadores", {}).keys():
+		var esta := false
+		for id in jugadores.keys():
+			if String(jugadores[id]["pais"]) == c:
+				esta = true
+		if not esta:
+			out.append(c)
+	return out
+
+
+@rpc("authority", "call_local", "reliable")
+func _reanudar(id: String, dia: int, cfg: Dictionary) -> void:
+	config = cfg
+	partida_id = id
+	en_juego = true
+	resultados = {}
+	velocidad = 0
+	_acc = 0.0
+	# los que no han vuelto: su país, a la IA (pueden entrar más tarde)
+	if anfitrion():
+		ausentes = {}
+		for c in faltan():
+			ausentes[c] = reanudando["jugadores"][c]
+	reanudando = {}
+	_cargar_y_seguir(id, dia)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _reincorporar(id: String, dia: int, j: Dictionary, cfg: Dictionary, vel: int, res: Dictionary) -> void:
+	jugadores = j
+	config = cfg
+	partida_id = id
+	resultados = res
+	en_juego = true
+	velocidad = vel
+	_cargar_y_seguir(id, dia)
+
+
+func _cargar_y_seguir(id: String, dia: int) -> void:
+	GS.save_path = _ruta(id, String(jugadores.get(mi_id(), yo)["pais"]))
+	GS.no_save = false
+	if not GS.load_game():
+		estado.emit("No se ha encontrado la partida guardada en este ordenador.")
+		GS.save_path = GS.SAVE_PATH
+		salir()
+		return
+	preparar_mundo(false)
+	dia_mundo = maxi(dia, GS.day)
+	reanudar_partida.emit()
+	_seguir()
+
+
+@rpc("authority", "call_local", "reliable")
+func _vuelve(c: String, j: Dictionary) -> void:
+	jugadores = j
+	preparar_mundo(false)
+	if GS.active and c != GS.pais:
+		GS.toast.emit("Vuelve el jugador de %s." % W.COUNTRIES.get(c, {}).get("name", c), "info", "bandera")
+	sala_cambiada.emit()
 
 
 @rpc("any_peer", "call_remote", "reliable")
@@ -306,10 +629,40 @@ func _hola(datos: Dictionary) -> void:
 	if not anfitrion():
 		return
 	var id := multiplayer.get_remote_sender_id()
+	var guardadas: Dictionary = datos.get("guardadas", {})
 	if en_juego:
+		# vuelve alguien que se había desconectado: retoma su país desde su última partida guardada
+		var su_pais := ""
+		for gp in guardadas.get(partida_id, []):
+			if ausentes.has(String(gp)):
+				su_pais = String(gp)
+		if su_pais != "":
+			jugadores[id] = ausentes[su_pais]
+			ausentes.erase(su_pais)
+			_reincorporar.rpc_id(id, partida_id, dia_mundo, jugadores, config, velocidad, resultados)
+			_vuelve.rpc(su_pais, jugadores)
+			return
 		_aviso.rpc_id(id, "La partida ya ha empezado.")
 		return
 	var d := datos.duplicate(true)
+	d.erase("guardadas")
+	# reanudando una partida guardada: solo entran quienes la jugaban, cada uno con su país
+	if not reanudando.is_empty():
+		# de los países que tiene guardados de esta partida, el que aún no tiene jugador
+		var su := ""
+		for gp in guardadas.get(String(reanudando["id"]), []):
+			if String(gp) in faltan():
+				su = String(gp)
+		if su == "":
+			_aviso.rpc_id(id, "Esta es una partida guardada: solo pueden entrar quienes la jugaban.")
+			return
+		d["pais"] = su
+		var gj: Dictionary = reanudando.get("jugadores", {}).get(su, {})
+		d["party"] = String(gj.get("party", d.get("party", "MP")))
+		jugadores[id] = {"name": String(d.get("name", gj.get("name", "Jugador"))), "pais": su, "party": d["party"], "look": d.get("look", {})}
+		_sala.rpc(jugadores, config)
+		estado.emit("%s vuelve a la partida guardada (%s)." % [jugadores[id]["name"], PD.PAISES[su]["name"]])
+		return
 	if d.get("name", "") == "":
 		d["name"] = "Jugador %d" % (jugadores.size() + 1)
 	# si su país está cogido, se le da uno libre
@@ -353,39 +706,45 @@ func _empezar(semilla: int, cfg: Dictionary) -> void:
 	cortes_propios = {}
 	velocidad = 0
 	_acc = 0.0
+	# cada ordenador guarda su partida (y la sala) cada mes en su archivo de esta partida en línea
+	partida_id = "%08x" % (semilla & 0xffffffff)
+	ausentes = {}
 	var mio: Dictionary = jugadores.get(mi_id(), yo)
+	GS.save_path = _ruta(partida_id, String(mio["pais"]))
 	empezar_partida.emit({"name": mio["name"], "party": mio["party"], "difficulty": int(cfg["difficulty"]), "years": int(cfg["years"]),
 		"mode": String(cfg["mode"]), "look": mio.get("look", {}), "pais": mio["pais"], "seed": semilla, "multi": true})
 
 
-## Tras crear la partida en este ordenador: los otros jugadores ocupan el sitio de sus países en el mundo
-func preparar_mundo() -> void:
+## Tras crear (o cargar) la partida en este ordenador: los otros jugadores ocupan el sitio de sus países en el mundo
+func preparar_mundo(nueva := true) -> void:
 	if not en_partida():
 		return
-	GS.no_save = true
 	for id in jugadores.keys():
 		if int(id) == mi_id():
 			continue
 		var c := String(jugadores[id]["pais"])
 		if W.COUNTRIES.has(c):
 			W.COUNTRIES[c]["leader"] = String(jugadores[id]["name"])
-			W.COUNTRIES[c]["title"] = _titulo(c)
+			W.COUNTRIES[c]["title"] = _titulo(c, String(jugadores[id].get("look", {}).get("g", "m")))
 			if not (jugadores[id].get("look", {}) as Dictionary).is_empty():
 				W.COUNTRIES[c]["look"] = jugadores[id]["look"]
-		if GS.countries.has(c):
+		if nueva and GS.countries.has(c):
 			GS.countries[c]["rel"] = 10.0
-	dia_mundo = GS.day
+	if nueva:
+		dia_mundo = GS.day
 	if anfitrion():
 		_precios.rpc(GS.mercado.get("precios", {}))
+	_guardar_sala()
 
 
-func _titulo(c: String) -> String:
+func _titulo(c: String, g := "m") -> String:
+	var f := g == "f"
 	match String(PD.PAISES.get(c, {}).get("regimen", "")):
 		"monarquia":
-			return "Emir"
+			return "Emira" if f else "Emir"
 		"junta":
-			return "General-Presidente"
-	return "Presidente"
+			return "General-Presidenta" if f else "General-Presidente"
+	return "Presidenta" if f else "Presidente"
 
 
 # ------------------------------------------------------------------ reloj del mundo
@@ -475,6 +834,8 @@ func desde_red() -> bool:
 func mes() -> void:
 	if en_partida() and anfitrion():
 		_precios.rpc(GS.mercado.get("precios", {}))
+	if en_partida():
+		_guardar_sala()
 
 
 @rpc("authority", "call_remote", "reliable")
@@ -658,6 +1019,8 @@ func _noticia(de: String, texto: String) -> void:
 func fin_propio(reason: String) -> void:
 	if en_partida():
 		_fin.rpc(GS.pais, reason)
+		# la partida de este jugador ha terminado: su archivo en línea ya no sirve
+		borrar_guardada(partida_id)
 
 
 @rpc("any_peer", "call_local", "reliable")

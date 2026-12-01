@@ -126,6 +126,7 @@ func _ready() -> void:
 			return
 	GS.open_request.connect(_on_request)
 	Red.empezar_partida.connect(start_new)
+	Red.reanudar_partida.connect(_reanudar_en_linea)
 	GS.deltas.connect(_on_deltas)
 	GS.game_over.connect(_on_game_over)
 	GS.result_text.connect(func(t): GS.toast.emit(t, "info", "info"))
@@ -231,6 +232,8 @@ func show_menu() -> void:
 	# volver al menú cierra la partida en línea (si la había)
 	if Red.activo():
 		Red.salir()
+	if GS.save_path.begins_with("user://enlinea_"):
+		GS.save_path = GS.SAVE_PATH
 	_clear_overlays()
 	Sfx.loop_stop("room")
 	Sfx.loop_stop("ring")
@@ -290,6 +293,14 @@ func start_new(opts: Dictionary) -> void:
 		open_overlay("newspaper", {"intro": true})
 		if GS.visitors.size() > 0:
 			open_overlay("advisor", {"item": GS.visitors[0]}))
+
+
+## Partida en línea reanudada (o vuelta tras una desconexión): Red ya ha cargado la partida de este ordenador
+func _reanudar_en_linea() -> void:
+	transition(func():
+		_show_office()
+		GS.set_speed(0)
+		GS.toast.emit("Partida en línea cargada. Pulse ▶ para continuar.", "info", "guardar"))
 
 
 func continue_game() -> void:
