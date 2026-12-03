@@ -25,6 +25,12 @@ var go_btn: Button
 var crear_btn: Button
 var unir_btn: Button
 var espera_lbl: Label
+var genero_btn: Button
+var codigo_box: HBoxContainer
+var codigo_lbl: Label
+var admitir_box: HBoxContainer
+var admitir_edit: LineEdit
+var guardadas_box: VBoxContainer
 
 
 func _ready() -> void:
@@ -55,8 +61,20 @@ func _ready() -> void:
 	name_edit.custom_minimum_size = Vector2(560, 50)
 	name_edit.add_theme_font_override("font", UI.f_serif_b)
 	name_edit.text_submitted.connect(func(_t): _enviar_yo())
+	var nh := UI.hbox(12)
+	left.add_child(nh)
+	name_edit.custom_minimum_size = Vector2(440, 50)
 	name_edit.focus_exited.connect(_enviar_yo)
-	left.add_child(name_edit)
+	nh.add_child(name_edit)
+	genero_btn = UI.btn("", "normal", 17)
+	genero_btn.custom_minimum_size = Vector2(200, 50)
+	genero_btn.pressed.connect(func():
+		var lk: Dictionary = Red.yo.get("look", {}).duplicate()
+		lk["g"] = "m" if String(lk.get("g", "m")) == "f" else "f"
+		Sfx.play("click", -4.0)
+		Red.cambiar_yo({"look": lk})
+		_refresh())
+	nh.add_child(genero_btn)
 	left.add_child(Widgets.section("Su país"))
 	var prow := UI.hbox(12)
 	left.add_child(prow)
@@ -95,6 +113,9 @@ func _ready() -> void:
 			_refresh())
 		ph.add_child(b)
 		party_btns[p] = b
+	left.add_child(Widgets.section("Partidas en línea guardadas"))
+	guardadas_box = UI.vbox(6)
+	left.add_child(guardadas_box)
 	# --- columna derecha: la conexión y la sala
 	var right := UI.vbox(12)
 	right.position = Vector2(900, 180)
@@ -111,7 +132,7 @@ func _ready() -> void:
 		_refresh())
 	ch.add_child(crear_btn)
 	ip_edit = LineEdit.new()
-	ip_edit.placeholder_text = "IP del anfitrión (p. ej. 85.12.34.56)"
+	ip_edit.placeholder_text = "IP o código del anfitrión"
 	ip_edit.custom_minimum_size = Vector2(380, 52)
 	ip_edit.text_submitted.connect(func(_t): _unirse())
 	ch.add_child(ip_edit)
@@ -127,6 +148,33 @@ func _ready() -> void:
 	ips_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	ips_lbl.custom_minimum_size = Vector2(880, 0)
 	right.add_child(ips_lbl)
+	# código de invitación: el de la partida (anfitrión) o el de respuesta (invitado), para mandarlo por WhatsApp
+	codigo_box = UI.hbox(10)
+	right.add_child(codigo_box)
+	codigo_lbl = UI.lbl("", UI.f_mono, 15, UI.CREAM)
+	codigo_lbl.custom_minimum_size = Vector2(700, 0)
+	codigo_lbl.clip_text = true
+	codigo_box.add_child(codigo_lbl)
+	var copiar := UI.btn("Copiar", "normal", 16)
+	copiar.custom_minimum_size = Vector2(130, 42)
+	copiar.pressed.connect(func():
+		DisplayServer.clipboard_set(Red.codigo_propio)
+		Sfx.play("click", -4.0)
+		estado_lbl.text = "Código copiado. Péguelo en un mensaje (WhatsApp, Telegram...).")
+	codigo_box.add_child(copiar)
+	admitir_box = UI.hbox(10)
+	right.add_child(admitir_box)
+	admitir_edit = LineEdit.new()
+	admitir_edit.placeholder_text = "Código de respuesta de un jugador (si no consigue entrar)"
+	admitir_edit.custom_minimum_size = Vector2(700, 44)
+	admitir_box.add_child(admitir_edit)
+	var adm := UI.btn("Admitir", "normal", 16)
+	adm.custom_minimum_size = Vector2(130, 44)
+	adm.pressed.connect(func():
+		if Red.admitir(admitir_edit.text):
+			admitir_edit.text = ""
+		Sfx.play("click", -4.0))
+	admitir_box.add_child(adm)
 	right.add_child(Widgets.section("Jugadores"))
 	lista = UI.vbox(8)
 	right.add_child(lista)
@@ -158,6 +206,7 @@ func _ready() -> void:
 		Red.empezar())
 	bottom.add_child(go_btn)
 	Red.sala_cambiada.connect(_refresh)
+	Red.codigo_listo.connect(func(_c: String): _refresh())
 	Red.estado.connect(func(t: String): estado_lbl.text = t)
 	_refresh()
 	modulate.a = 0.0
@@ -180,14 +229,10 @@ func _enviar_yo() -> void:
 func _unirse() -> void:
 	var ip := ip_edit.text.strip_edges()
 	if ip == "":
-		estado_lbl.text = "Escriba la IP del anfitrión."
+		estado_lbl.text = "Escriba la IP o pegue el código de invitación del anfitrión."
 		return
 	_enviar_yo()
-	var puerto := Red.PUERTO
-	if ":" in ip:
-		puerto = int(ip.get_slice(":", 1))
-		ip = ip.get_slice(":", 0)
-	Red.unirse(ip, puerto)
+	Red.unirse(ip)
 	_refresh()
 
 
@@ -273,3 +318,61 @@ func _refresh() -> void:
 	go_btn.visible = Red.anfitrion()
 	go_btn.disabled = motivo != ""
 	espera_lbl.text = motivo if Red.anfitrion() else ("Esperando a que el anfitrión empiece..." if Red.activo() else "")
+	# reanudando una partida guardada
+	if not Red.reanudando.is_empty():
+		go_btn.text = "REANUDAR"
+		var fl: Array = Red.faltan().map(func(c): return String(PD.PAISES[c]["name"]))
+		if motivo == "" and not fl.is_empty():
+			espera_lbl.text = "Faltan: %s (si empieza sin ellos, sus países los lleva la IA hasta que vuelvan)" % ", ".join(fl)
+	else:
+		go_btn.text = "EMPEZAR"
+	# código de invitación y admitir
+	codigo_box.visible = Red.codigo_propio != ""
+	codigo_lbl.text = ("Código de la partida: " if Red.anfitrion() else "Su código de respuesta: ") + Red.codigo_propio
+	admitir_box.visible = Red.anfitrion()
+	genero_btn.text = "Presidenta" if String(Red.yo.get("look", {}).get("g", "m")) == "f" else "Presidente"
+	_guardadas()
+
+
+## Partidas en línea guardadas en este ordenador: reanudarlas (si era el anfitrión) o volver a ellas
+func _guardadas() -> void:
+	for c in guardadas_box.get_children():
+		c.queue_free()
+	var lista_g: Array = Red.partidas_guardadas()
+	if lista_g.is_empty():
+		guardadas_box.add_child(UI.lbl("Ninguna. Las partidas en línea se guardan solas cada mes.", UI.f_sans, 15, UI.DIM))
+		return
+	for m in lista_g.slice(0, 3):
+		var row := UI.hbox(8)
+		var paises: Array = (m.get("jugadores", {}) as Dictionary).keys().map(func(c): return String(PD.PAISES.get(c, {"name": c})["name"]))
+		var txt := "%s · %s · usted: %s" % [String(m.get("fecha", "")).substr(0, 16).replace("T", " "), ", ".join(paises), PD.PAISES.get(String(m["mi_pais"]), {"name": m["mi_pais"]})["name"]]
+		var l := UI.lbl(txt, UI.f_sans, 14, UI.TEXT)
+		l.custom_minimum_size = Vector2(430, 0)
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		row.add_child(l)
+		var meta: Dictionary = m
+		if bool(m.get("anfitrion", false)):
+			var rb := UI.btn("Reanudar", "normal", 15)
+			rb.disabled = Red.activo()
+			rb.pressed.connect(func():
+				_enviar_yo()
+				Red.reanudar(meta)
+				_refresh())
+			row.add_child(rb)
+		else:
+			var vb := UI.btn("Volver", "normal", 15)
+			vb.disabled = Red.activo() or String(m.get("direccion", "")) == ""
+			vb.tooltip_text = "Se conecta otra vez al anfitrión de esa partida. Si entraron con código, pídale uno nuevo y péguelo arriba."
+			vb.pressed.connect(func():
+				_enviar_yo()
+				Red.yo["pais"] = String(meta["mi_pais"])
+				ip_edit.text = String(meta.get("direccion", ""))
+				Red.unirse(String(meta.get("direccion", "")))
+				_refresh())
+			row.add_child(vb)
+		var bb := UI.btn("Borrar", "ghost", 14)
+		bb.pressed.connect(func():
+			Red.borrar_guardada(String(meta["id"]), String(meta["mi_pais"]))
+			_refresh())
+		row.add_child(bb)
+		guardadas_box.add_child(row)

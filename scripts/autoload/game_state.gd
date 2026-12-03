@@ -2373,10 +2373,13 @@ func save_game() -> void:
 	d["inbox"] = _serial_queue(inbox)
 	d["visitors"] = _serial_queue(visitors)
 	d["alerts"] = _serial_queue(alerts)
-	var f := FileAccess.open(save_path, FileAccess.WRITE)
+	# a un archivo aparte y luego se cambia de nombre: si el ordenador se apaga a mitad, no se pierde la partida
+	var tmp := save_path + ".tmp"
+	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f:
 		f.store_string(JSON.stringify(d))
 		f.close()
+		DirAccess.rename_absolute(ProjectSettings.globalize_path(tmp), ProjectSettings.globalize_path(save_path))
 
 
 func _serial_queue(q: Array) -> Array:
